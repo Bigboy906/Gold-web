@@ -6,9 +6,10 @@ import NewsFilter from "./NewsFilter";
 import MultiTimeframe from "./MultiTimeframe";
 import Sentiment from "./Sentiment";
 
+const API = "https://gold-web.onrender.com";
 const TIMEFRAMES = ["5m", "15m", "30m", "1H", "4H"];
-const RR_OPTIONS = ["1:1.5", "1:2", "1:3", "1:3.5"];
 const PAIRS = ["XAU/USD", "BTC/USD"];
+const GRADE_COLORS = { A: "#4ade80", B: "#fbbf24", C: "#9ca3af" };
 
 function getSessionInfo() {
   const now = new Date();
@@ -77,7 +78,6 @@ function CandlestickBackground() {
 export default function App() {
   const [signal, setSignal] = useState(null);
   const [loading, setLoading] = useState(false);
-  const [selectedRR, setSelectedRR] = useState("1:2");
   const [selectedTF, setSelectedTF] = useState("15m");
   const [selectedPair, setSelectedPair] = useState("XAU/USD");
   const [error, setError] = useState(null);
@@ -96,8 +96,8 @@ export default function App() {
     const fetchPrices = async () => {
       try {
         const [goldRes, btcRes] = await Promise.all([
-          fetch("https://gold-web.onrender.com/price?pair=XAU%2FUSD"),
-          fetch("https://gold-web.onrender.com/price?pair=BTC%2FUSD"),
+          fetch(`${API}/price?pair=XAU%2FUSD`),
+          fetch(`${API}/price?pair=BTC%2FUSD`),
         ]);
         const goldData = await goldRes.json();
         const btcData = await btcRes.json();
@@ -118,9 +118,9 @@ export default function App() {
     setSignal(null);
     setMessage(null);
     try {
-      const rrParam = selectedRR.replace(":", "%3A");
       const pairParam = encodeURIComponent(selectedPair);
-      const res = await fetch(`https://gold-web.onrender.com/smc/${rrParam}?pair=${pairParam}&tf=${selectedTF}`);
+      // RR is fixed on the server. The "3" here is ignored by the backend.
+      const res = await fetch(`${API}/smc/3?pair=${pairParam}&tf=${selectedTF}`);
       const data = await res.json();
       if (data.error) setError(data.error);
       else if (data.limitOrders) { setSignal(data); setMessage(data.message); setActiveTab("signal"); }
@@ -128,10 +128,16 @@ export default function App() {
       else {
         setSignal(data);
         setActiveTab("signal");
-        const saved = localStorage.getItem("signalHistory");
-        const history = saved ? JSON.parse(saved) : [];
-        history.push(data);
-        localStorage.setItem("signalHistory", JSON.stringify(history));
+        // save to local history, but never the same signal twice
+        try {
+          const saved = localStorage.getItem("signalHistory");
+          const history = saved ? JSON.parse(saved) : [];
+          const exists = history.some(h => h.pair === data.pair && h.direction === data.direction && h.signalCandle && h.signalCandle === data.signalCandle);
+          if (!exists) {
+            history.push(data);
+            localStorage.setItem("signalHistory", JSON.stringify(history));
+          }
+        } catch (e) {}
       }
     } catch (err) {
       setError("Failed to connect to server");
@@ -146,17 +152,19 @@ export default function App() {
     { text: `Session: ${sessionInfo.session}`, color: sessionInfo.sessionColor },
     { text: sessionInfo.killzone ? `🎯 ${sessionInfo.killzone} ACTIVE` : "No Killzone", color: sessionInfo.killzone ? sessionInfo.killzoneColor : "#6b7280" },
     { text: `Strategy: SMC + Price Action`, color: "#60a5fa" },
-    { text: `HTF/LTF Dynamic • Chart Patterns • Exhaustion Detection`, color: "#a855f7" },
-    { text: `MSS • IDM • OB • BB • FVG • Liquidity • Supply/Demand`, color: "#d1d5db" },
+    { text: `HTF/LTF Dynamic • Exhaustion Detection • Closed Candles Only`, color: "#a855f7" },
+    { text: `MSS • BOS • Order Blocks • FVG • Sweeps • Candle Confirmation`, color: "#d1d5db" },
   ];
   const allTickers = [...tickerItems, ...tickerItems, ...tickerItems];
   const currentPrice = prices[selectedPair];
   const tabs = ["signal", "chart", "tools", "market"];
   const tabLabels = { signal: "Signal", chart: "Chart", tools: "Tools", market: "Market" };
+  const rr = signal?.rr || 3;
+
+  const chip = (bg, color, border) => ({ padding: "2px 8px", borderRadius: 20, fontSize: 10, background: bg, color, border: `1px solid ${border}` });
 
   return (
     <div style={{ background: "#0a0a0f", height: "100vh", color: "white", fontFamily: "sans-serif", display: "flex", flexDirection: "column", position: "relative", overflow: "hidden" }}>
-Line 2 — inner positioned div (currently has minHeight: "100vh"):
       <CandlestickBackground />
 
       <style>{`
@@ -206,7 +214,7 @@ Line 2 — inner positioned div (currently has minHeight: "100vh"):
         {sessionInfo.killzone && (
           <div style={{ margin: "8px 12px 0", borderRadius: 10, border: "1px solid rgba(249,115,22,0.4)", background: "rgba(249,115,22,0.1)", padding: "6px 12px", display: "flex", alignItems: "center", gap: 8 }}>
             <span style={{ animation: "pulse 2s infinite" }}>🎯</span>
-            <span style={{ color: "#fdba74", fontWeight: 600, fontSize: 11 }}>{sessionInfo.killzone} is ACTIVE — High probability zone</span>
+            <span style={{ color: "#fdba74", fontWeight: 600, fontSize: 11 }}>{sessionInfo.killzone} is ACTIVE</span>
             <span style={{ marginLeft: "auto", fontSize: 11, color: sessionInfo.sessionColor }}>{sessionInfo.session}</span>
           </div>
         )}
@@ -226,14 +234,6 @@ Line 2 — inner positioned div (currently has minHeight: "100vh"):
               <button key={tf} onClick={() => setSelectedTF(tf)}
                 style={{ padding: "5px 12px", borderRadius: 8, fontSize: 12, fontWeight: 500, cursor: "pointer", border: selectedTF === tf ? "none" : "1px solid rgba(255,255,255,0.1)", background: selectedTF === tf ? "#f59e0b" : "rgba(255,255,255,0.08)", color: selectedTF === tf ? "black" : "#d1d5db", boxShadow: selectedTF === tf ? "0 0 12px rgba(234,179,8,0.7)" : "none" }}>
                 {tf}
-              </button>
-            ))}
-          </div>
-          <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 10 }}>
-            {RR_OPTIONS.map(rr => (
-              <button key={rr} onClick={() => setSelectedRR(rr)}
-                style={{ padding: "5px 12px", borderRadius: 8, fontSize: 12, fontWeight: 500, cursor: "pointer", border: selectedRR === rr ? "none" : "1px solid rgba(255,255,255,0.1)", background: selectedRR === rr ? "#f59e0b" : "rgba(255,255,255,0.08)", color: selectedRR === rr ? "black" : "#d1d5db", boxShadow: selectedRR === rr ? "0 0 12px rgba(234,179,8,0.7)" : "none" }}>
-                {rr}
               </button>
             ))}
           </div>
@@ -285,6 +285,9 @@ Line 2 — inner positioned div (currently has minHeight: "100vh"):
                     <span style={{ color: "#9ca3af", fontSize: 11, textTransform: "uppercase", letterSpacing: 1 }}>📍 Limit Orders</span>
                     <span style={{ color: "#f59e0b", fontSize: 12, fontWeight: "bold" }}>Current: {signal.limitOrders.currentPrice}</span>
                   </div>
+                  {!signal.limitOrders.buyLimit && !signal.limitOrders.sellLimit && (
+                    <div style={{ padding: 12, color: "#6b7280", fontSize: 12 }}>No fresh zone near price in the {signal.limitOrders.bias} direction.</div>
+                  )}
                   {signal.limitOrders.buyLimit && (
                     <div style={{ padding: 12, borderBottom: "1px solid rgba(255,255,255,0.08)", background: "rgba(34,197,94,0.04)" }}>
                       <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 8 }}>
@@ -345,15 +348,23 @@ Line 2 — inner positioned div (currently has minHeight: "100vh"):
                     <div>
                       <p style={{ color: "#9ca3af", fontSize: 10, marginBottom: 2 }}>SMC • {signal.timeframe}</p>
                       <p style={{ fontWeight: "bold", fontSize: 18 }}>{signal.pair}</p>
-                      {signal.chartPattern && <p style={{ color: "#a78bfa", fontSize: 10, marginTop: 2 }}>📐 {signal.chartPattern}</p>}
                     </div>
                     <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-end", gap: 4 }}>
-                      <span style={{ fontSize: 11, color: "#9ca3af" }}>Conf: <strong style={{ color: "white" }}>{signal.confidence}%</strong></span>
+                      <span style={{ fontSize: 11, color: "#9ca3af" }}>
+                        Grade: <strong style={{ color: GRADE_COLORS[signal.grade] || "white" }}>{signal.grade}</strong> ({signal.confluence}/{signal.maxConfluence} checks)
+                      </span>
                       <span style={{ padding: "5px 14px", borderRadius: 8, fontWeight: "bold", fontSize: 14, background: signal.direction === "BUY" ? "rgba(34,197,94,0.2)" : "rgba(239,68,68,0.2)", color: signal.direction === "BUY" ? "#4ade80" : "#f87171", border: signal.direction === "BUY" ? "1px solid rgba(34,197,94,0.4)" : "1px solid rgba(239,68,68,0.4)", boxShadow: signal.direction === "BUY" ? "0 0 12px rgba(74,222,128,0.5)" : "0 0 12px rgba(248,113,113,0.5)" }}>
                         {signal.direction}
                       </span>
                       {signal.exhaustion && <span style={{ fontSize: 9, color: "#ef4444", background: "rgba(239,68,68,0.1)", padding: "2px 6px", borderRadius: 4, border: "1px solid rgba(239,68,68,0.3)" }}>⚠️ EXHAUSTION</span>}
                     </div>
+                  </div>
+
+                  {/* Logged status */}
+                  <div style={{ padding: "6px 14px", borderBottom: "1px solid rgba(255,255,255,0.1)", fontSize: 10, color: signal.alreadyLogged ? "#4ade80" : "#9ca3af", background: "rgba(255,255,255,0.03)" }}>
+                    {signal.alreadyLogged
+                      ? "✓ Logged by the scanner (email sent)"
+                      : "Not logged yet. The scanner logs and emails only the timeframe set on the server."}
                   </div>
 
                   {/* Entry / SL */}
@@ -371,9 +382,9 @@ Line 2 — inner positioned div (currently has minHeight: "100vh"):
                   {/* 3 TPs */}
                   <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", borderBottom: "1px solid rgba(255,255,255,0.1)" }}>
                     {[
-                      { label: "TP1 (1.5R)", value: signal.tp1, color: "#4ade80" },
-                      { label: "TP2 (3R)", value: signal.tp2, color: "#86efac" },
-                      { label: "TP3 (5R)", value: signal.tp3, color: "#bbf7d0" },
+                      { label: "TP1 (1R)", value: signal.tp1, color: "#4ade80" },
+                      { label: `TP2 (${((1 + rr) / 2).toFixed(1)}R)`, value: signal.tp2, color: "#86efac" },
+                      { label: `TP3 (${rr}R)`, value: signal.tp3, color: "#bbf7d0" },
                     ].map((item, i) => (
                       <div key={i} style={{ padding: 10, textAlign: "center", borderRight: i < 2 ? "1px solid rgba(255,255,255,0.05)" : "none" }}>
                         <p style={{ color: "#6b7280", fontSize: 9, marginBottom: 3 }}>{item.label}</p>
@@ -388,21 +399,19 @@ Line 2 — inner positioned div (currently has minHeight: "100vh"):
                     <span style={{ color: "#fcd34d", fontWeight: "bold", fontSize: 13 }}>{signal.trailingStop}</span>
                   </div>
 
-                  {/* Indicators Grid */}
+                  {/* Info Grid */}
                   <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6, padding: 12, borderBottom: "1px solid rgba(255,255,255,0.1)" }}>
                     {[
                       { label: `${signal.htf || "HTF"} Bias`, value: signal.trend, color: signal.trend?.includes("Bullish") ? "#4ade80" : "#f87171" },
-                      { label: "R:R", value: signal.rr, color: "#f59e0b" },
-                      { label: `${signal.htf || "HTF"} RSI`, value: signal.htfRSI, color: "white" },
-                      { label: `${signal.ltf || "LTF"} RSI`, value: signal.ltfRSI, color: "white" },
+                      { label: "R:R", value: `1:${rr}`, color: "#f59e0b" },
+                      { label: "Risk per unit", value: signal.riskUsd ? `$${signal.riskUsd}` : "N/A", color: "#fcd34d" },
                       { label: "Market State", value: signal.marketState || "N/A", color: signal.marketState === "BREAKOUT" ? "#fb923c" : signal.marketState === "TREND" ? "#60a5fa" : "#9ca3af" },
-                      { label: "EMA Ribbon", value: signal.emaAligned ? (signal.emaConfirmed ? "✓ Aligned" : "✗ Against") : "Neutral", color: signal.emaAligned && signal.emaConfirmed ? "#4ade80" : "#f87171" },
                       { label: "Structure", value: signal.structureLabels || "N/A", color: "#c4b5fd" },
                       { label: "Dominant", value: signal.dominantTrend || "N/A", color: signal.dominantTrend === "Bullish" ? "#4ade80" : signal.dominantTrend === "Bearish" ? "#f87171" : "#9ca3af" },
-                      { label: "Chart Pattern", value: signal.chartPattern || "None", color: "#67e8f9" },
                       { label: "Exhaustion", value: signal.exhaustion ? "⚠️ YES" : "✓ No", color: signal.exhaustion ? "#f87171" : "#4ade80" },
-                      { label: "Wick Cluster", value: signal.wickCluster || "None", color: signal.wickCluster ? "#f9a8d4" : "#6b7280" },
                       { label: "Range Zone", value: signal.range ? `${signal.range.position} ${signal.range.pct}%` : "N/A", color: signal.range?.position === "Premium" ? "#f87171" : "#4ade80" },
+                      { label: "Signal Candle (UTC)", value: signal.signalCandle || "N/A", color: "#9ca3af" },
+                      { label: "Grade", value: `${signal.grade} (${signal.confluence}/${signal.maxConfluence})`, color: GRADE_COLORS[signal.grade] || "white" },
                     ].map((item, i) => (
                       <div key={i} style={{ background: "rgba(255,255,255,0.05)", borderRadius: 8, padding: 8, border: "1px solid rgba(255,255,255,0.08)" }}>
                         <p style={{ color: "#6b7280", fontSize: 10, marginBottom: 2 }}>{item.label}</p>
@@ -416,50 +425,26 @@ Line 2 — inner positioned div (currently has minHeight: "100vh"):
                     <p style={{ color: "#6b7280", fontSize: 10, marginBottom: 6 }}>Entry Signals</p>
                     <div style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
                       {signal.reasons?.split(", ").map((reason, i) => (
-                        <span key={i} style={{ padding: "2px 8px", borderRadius: 20, fontSize: 10, background: "rgba(245,158,11,0.1)", color: "#fcd34d", border: "1px solid rgba(245,158,11,0.3)" }}>{reason}</span>
+                        <span key={i} style={chip("rgba(245,158,11,0.1)", "#fcd34d", "rgba(245,158,11,0.3)")}>{reason}</span>
                       ))}
                     </div>
                   </div>
 
-                  {/* Extra Confluence */}
+                  {/* Context */}
                   <div style={{ padding: 12, borderBottom: "1px solid rgba(255,255,255,0.1)" }}>
-                    <p style={{ color: "#6b7280", fontSize: 10, marginBottom: 6 }}>Extra Confluence</p>
+                    <p style={{ color: "#6b7280", fontSize: 10, marginBottom: 6 }}>Context</p>
                     <div style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
-                      {signal.dominantTrend && signal.dominantTrend !== "Neutral" && <span style={{ padding: "2px 8px", borderRadius: 20, fontSize: 10, background: "rgba(6,182,212,0.1)", color: "#67e8f9", border: "1px solid rgba(6,182,212,0.3)" }}>Dominant: {signal.dominantTrend}</span>}
-                      {signal.mss && <span style={{ padding: "2px 8px", borderRadius: 20, fontSize: 10, background: "rgba(168,85,247,0.1)", color: "#c4b5fd", border: "1px solid rgba(168,85,247,0.3)" }}>{signal.mss}</span>}
-                      {signal.idm && <span style={{ padding: "2px 8px", borderRadius: 20, fontSize: 10, background: "rgba(59,130,246,0.1)", color: "#93c5fd", border: "1px solid rgba(59,130,246,0.3)" }}>{signal.idm}</span>}
-                      {signal.breaker && <span style={{ padding: "2px 8px", borderRadius: 20, fontSize: 10, background: "rgba(236,72,153,0.1)", color: "#f9a8d4", border: "1px solid rgba(236,72,153,0.3)" }}>{signal.breaker}</span>}
-                      {signal.sss && <span style={{ padding: "2px 8px", borderRadius: 20, fontSize: 10, background: "rgba(245,158,11,0.1)", color: "#fcd34d", border: "1px solid rgba(245,158,11,0.3)" }}>{signal.sss}</span>}
-                      {signal.trendlineSweep && <span style={{ padding: "2px 8px", borderRadius: 20, fontSize: 10, background: "rgba(34,197,94,0.1)", color: "#86efac", border: "1px solid rgba(34,197,94,0.3)" }}>{signal.trendlineSweep}</span>}
-                      {signal.chartPattern && <span style={{ padding: "2px 8px", borderRadius: 20, fontSize: 10, background: "rgba(99,102,241,0.1)", color: "#a5b4fc", border: "1px solid rgba(99,102,241,0.3)" }}>📐 {signal.chartPattern}</span>}
-                      {signal.wickCluster && <span style={{ padding: "2px 8px", borderRadius: 20, fontSize: 10, background: "rgba(244,114,182,0.1)", color: "#f9a8d4", border: "1px solid rgba(244,114,182,0.3)" }}>{signal.wickCluster}</span>}
-                      {signal.supplyDemand && <span style={{ padding: "2px 8px", borderRadius: 20, fontSize: 10, background: "rgba(249,115,22,0.1)", color: "#fdba74", border: "1px solid rgba(249,115,22,0.3)" }}>{signal.supplyDemand}</span>}
-                      {signal.equalLevels && <span style={{ padding: "2px 8px", borderRadius: 20, fontSize: 10, background: "rgba(239,68,68,0.1)", color: "#fca5a5", border: "1px solid rgba(239,68,68,0.3)" }}>{signal.equalLevels}</span>}
-                      {!signal.mss && !signal.idm && !signal.breaker && !signal.sss && !signal.trendlineSweep && !signal.chartPattern && !signal.wickCluster && !signal.supplyDemand && !signal.equalLevels && (
+                      {signal.dominantTrend && signal.dominantTrend !== "Neutral" && <span style={chip("rgba(6,182,212,0.1)", "#67e8f9", "rgba(6,182,212,0.3)")}>Dominant: {signal.dominantTrend}</span>}
+                      {signal.mss && <span style={chip("rgba(168,85,247,0.1)", "#c4b5fd", "rgba(168,85,247,0.3)")}>{signal.mss}</span>}
+                      {(!signal.dominantTrend || signal.dominantTrend === "Neutral") && !signal.mss && (
                         <span style={{ color: "#6b7280", fontSize: 11 }}>None detected</span>
                       )}
                     </div>
                   </div>
 
-                  {/* Orderflow */}
-                  {signal.orderflow && (
-                    <div style={{ padding: 12, borderBottom: "1px solid rgba(255,255,255,0.1)" }}>
-                      <p style={{ color: "#6b7280", fontSize: 10, marginBottom: 8 }}>Orderflow (CVD)</p>
-                      <div style={{ display: "flex", height: 8, borderRadius: 4, overflow: "hidden", marginBottom: 6 }}>
-                        <div style={{ background: "#22c55e", width: `${signal.orderflow.buyPct}%` }} />
-                        <div style={{ background: "#ef4444", width: `${signal.orderflow.sellPct}%` }} />
-                      </div>
-                      <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11 }}>
-                        <span style={{ color: "#4ade80" }}>Buy: {signal.orderflow.buyPct}%</span>
-                        <span style={{ color: signal.orderflow.trend === "positive" ? "#4ade80" : "#f87171" }}>{signal.orderflow.trend === "positive" ? "▲" : "▼"} {signal.orderflow.cvd} CVD</span>
-                        <span style={{ color: "#f87171" }}>Sell: {signal.orderflow.sellPct}%</span>
-                      </div>
-                    </div>
-                  )}
-
                   {/* Analysis */}
                   <div style={{ padding: 12 }}>
-                    <p style={{ color: "#6b7280", fontSize: 10, marginBottom: 6 }}>⚡ AI Analysis</p>
+                    <p style={{ color: "#6b7280", fontSize: 10, marginBottom: 6 }}>⚡ Analysis</p>
                     <p style={{ color: "#e5e7eb", fontSize: 12, lineHeight: 1.6 }}>{signal.analysis}</p>
                   </div>
                 </div>
