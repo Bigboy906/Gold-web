@@ -40,6 +40,32 @@ const TF_MAP = {
 };
 const SCAN_TFS = (process.env.SCAN_TFS || "15m").split(",").map(s => s.trim()).filter(t => TF_MAP[t]);
 
+// A pending limit order is cancelled if not filled after this many LTF candles
+const LIMIT_EXPIRE_CANDLES = parseInt(process.env.LIMIT_EXPIRE_CANDLES || "12", 10);
+
+// Session filter (UTC hours). Signals outside it are NOT logged or emailed. Weekends are blocked too.
+// Only applies to the pairs listed in SESSION_FILTER_PAIRS (BTC trades 24/7, so it is left out).
+const SESSION_START_UTC = parseFloat(process.env.SESSION_START_UTC || "7");
+const SESSION_END_UTC = parseFloat(process.env.SESSION_END_UTC || "20");
+const SESSION_FILTER_PAIRS = (process.env.SESSION_FILTER_PAIRS || "XAU/USD").split(",").map(s => s.trim());
+
+// News blackout, typed by hand in .env as UTC ranges, comma separated:
+// NEWS_BLOCKS=2026-12-04T13:00/2026-12-04T14:30,2026-12-10T13:00/2026-12-10T14:00
+const NEWS_BLOCKS = (process.env.NEWS_BLOCKS || "")
+  .split(",").map(s => s.trim()).filter(Boolean)
+  .map(r => {
+    const [a, b] = r.split("/");
+    const p = x => Date.parse(x && x.endsWith("Z") ? x : x + "Z");
+    return { from: p(a), to: p(b) };
+  })
+  .filter(w => isFinite(w.from) && isFinite(w.to));
+
+// Cost per trade in PRICE units (spread + slippage). Subtracted from every trade in the R stats.
+const COSTS = {
+  "XAU/USD": parseFloat(process.env.COST_XAU || "0.5"),
+  "BTC/USD": parseFloat(process.env.COST_BTC || "40"),
+};
+
 const INTERVAL_MIN = { "5m": 5, "15m": 15, "30m": 30, "1H": 60, "4H": 240 };
 const INTERVAL_API = { "5m": "5min", "15m": "15min", "30m": "30min", "1H": "1h", "4H": "4h" };
 
@@ -140,45 +166,78 @@ function saveSignals() {
   catch (err) { console.error("Could not save signals:", err.message); }
 }
 
-// Walks candles after the signal and records how far price went.
-// If SL and a TP are hit in the same candle, SL is assumed first (the safe, pessimistic choice).
-function evaluateSignal(s, candles) {
+// Walks the candles after a trade idea and records what happened.
+// MARKET trade: filled at once. LIMIT order: waits for price to touch the entry first.
+// Rules when the order inside one candle is unknown:
+//   - SL and a TP in the same candle  -> SL (pessimistic)
+//   - the candle that fills a limit   -> only the SL is checked, TPs are not counted on it
+//   - price reaches TP1 before the limit fills -> MISSED (the move left without us)
+function evaluateTrade(s, candles) {
   const buy = s.direction === "BUY";
+  const isLimit = s.type === "LIMIT";
   const intervalMs = INTERVAL_MIN[s.ltf] * 60 * 1000;
+
   if (candles.length && candles[0].ts > s.createdTs + intervalMs) {
     // candle history no longer reaches back to the entry, can't judge it honestly
     if (s.status !== "UNKNOWN") { s.status = "UNKNOWN"; s.closedAt = new Date().toISOString(); return true; }
     return false;
   }
+
   const after = candles.filter(c => c.ts > s.createdTs);
-  let tpReached = 0;
-  let status = "OPEN";
+  let filled = !isLimit;
+  let filledTs = filled ? s.createdTs : null;
+  let tpReached = 0, result = null, sinceFill = 0, waited = 0, lastClose = null;
 
   for (const c of after) {
+    lastClose = c.close;
+
+    if (!filled) {
+      waited++;
+      const touched = buy ? c.low <= s.entry : c.high >= s.entry;
+      if (touched) {
+        filled = true; filledTs = c.ts;
+        if (buy ? c.low <= s.stopLoss : c.high >= s.stopLoss) { result = "SL"; break; }
+        continue;
+      }
+      if (buy ? c.high >= s.tp1 : c.low <= s.tp1) { result = "MISSED"; break; }
+      if (waited >= LIMIT_EXPIRE_CANDLES) { result = "EXPIRED_UNFILLED"; break; }
+      continue;
+    }
+
+    sinceFill++;
     const slHit = buy ? c.low <= s.stopLoss : c.high >= s.stopLoss;
-    if (slHit) { status = tpReached === 0 ? "SL" : `TP${tpReached}_THEN_SL`; break; }
+    if (slHit) { result = tpReached === 0 ? "SL" : `TP${tpReached}_THEN_SL`; break; }
     for (let n = tpReached + 1; n <= 3; n++) {
       const tp = s["tp" + n];
       if (buy ? c.high >= tp : c.low <= tp) tpReached = n; else break;
     }
-    if (tpReached === 3) { status = "TP3"; break; }
+    if (tpReached === 3) { result = "TP3"; break; }
   }
 
-  if (status === "OPEN" && after.length >= EXPIRE_CANDLES) {
-    status = tpReached ? `TP${tpReached}_EXPIRED` : "EXPIRED";
-  }
+  let status;
+  if (result) status = result;
+  else if (!filled) status = "PENDING";
+  else if (sinceFill >= EXPIRE_CANDLES) status = tpReached ? `TP${tpReached}_EXPIRED` : "EXPIRED";
+  else status = "OPEN";
 
-  if (status !== s.status || tpReached !== s.tpReached) {
-    s.status = status;
-    s.tpReached = tpReached;
-    if (status !== "OPEN") s.closedAt = new Date().toISOString();
-    return true;
-  }
-  return false;
+  let markPrice = s.markPrice ?? null;
+  if (/EXPIRED$/.test(status)) markPrice = lastClose; // unfinished part is valued at the last close
+
+  const changed =
+    status !== s.status || tpReached !== s.tpReached ||
+    filledTs !== (s.filledTs ?? null) || markPrice !== (s.markPrice ?? null);
+  if (!changed) return false;
+
+  s.status = status;
+  s.tpReached = tpReached;
+  s.filledTs = filledTs;
+  s.markPrice = markPrice;
+  if (status !== "OPEN" && status !== "PENDING") s.closedAt = new Date().toISOString();
+  return true;
 }
 
 async function resolveOpenSignals() {
-  const open = signals.filter(s => s.status === "OPEN");
+  const open = signals.filter(s => s.status === "OPEN" || s.status === "PENDING");
   if (!open.length) return;
   const groups = {};
   for (const s of open) (groups[`${s.pair}|${s.ltf}`] ||= []).push(s);
@@ -189,14 +248,13 @@ async function resolveOpenSignals() {
     try {
       const candles = await fetchCandles(pair, ltf, 100);
       if (!candles) continue;
-      for (const s of groups[key]) if (evaluateSignal(s, candles)) changed = true;
+      for (const s of groups[key]) if (evaluateTrade(s, candles)) changed = true;
     } catch (err) {
       console.error("Outcome check failed:", err.message);
     }
   }
   if (changed) saveSignals();
 }
-
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 // EMAIL
@@ -235,6 +293,38 @@ async function sendSignalEmail(signal) {
     console.log("Email sent successfully");
   } catch (err) {
     console.error("Email error:", err.message);
+  }
+}
+
+async function sendLimitEmail(o) {
+  const label = o.direction === "BUY" ? "🟢 BUY LIMIT" : "🔴 SELL LIMIT";
+  const row = (name, color, val) => `<tr><td style="padding: 8px; color: ${color}; border: 1px solid #333;">${name}</td><td style="padding: 8px; color: white; border: 1px solid #333;">${val}</td></tr>`;
+  const html = `
+    <div style="font-family: sans-serif; background: #0a0a0f; color: white; padding: 24px; border-radius: 12px; max-width: 500px;">
+      <h2 style="color: #f59e0b;">📍 GoldSignal Limit Order</h2>
+      <h3 style="color: white;">${label} — ${o.pair}</h3>
+      <p style="color: #9ca3af;">Zone: ${o.source} | Timeframe: ${o.htf}/${o.ltf}</p>
+      <table style="width:100%; border-collapse: collapse; margin: 16px 0;">
+        ${row("Limit Entry", "#f59e0b", o.entry.toFixed(2))}
+        ${row("TP1", "#22c55e", o.tp1.toFixed(2))}
+        ${row("TP2", "#22c55e", o.tp2.toFixed(2))}
+        ${row("TP3", "#22c55e", o.tp3.toFixed(2))}
+        ${row("Stop Loss", "#ef4444", o.stopLoss.toFixed(2))}
+      </table>
+      <p style="color: #9ca3af; font-size: 13px;">Cancelled automatically if not filled in ${LIMIT_EXPIRE_CANDLES} ${o.ltf} candles, or if price reaches TP1 first.</p>
+      <p style="color: #6b7280; font-size: 11px; margin-top: 16px;">Sent at ${new Date().toUTCString()}</p>
+    </div>
+  `;
+  try {
+    await resend.emails.send({
+      from: "GoldSignal <onboarding@resend.dev>",
+      to: [ALERT_EMAIL],
+      subject: `📍 ${o.direction} LIMIT ${o.pair} @ ${o.entry.toFixed(2)} | ${o.source}`,
+      html,
+    });
+    console.log("Limit email sent");
+  } catch (err) {
+    console.error("Limit email error:", err.message);
   }
 }
 
@@ -543,11 +633,12 @@ function calcTrailingStop(candles, direction, atr) {
   return recentHigh + atr * 0.5;
 }
 
-// Limit order idea at the nearest fresh zone, in the direction of the HTF bias only
+// Limit order idea at the nearest fresh zone, in the direction of the HTF bias only.
+// Returns { display, raw }. display is for the website. raw is the numbers to log (null if the stop is too tight or too wide).
 function buildLimitOrder(price, dir, atr, ob, fvg, rr) {
-  const base = { currentPrice: price.toFixed(2), bias: dir, buyLimit: null, sellLimit: null };
+  const display = { currentPrice: price.toFixed(2), bias: dir, buyLimit: null, sellLimit: null };
   const zones = [ob[dir], fvg[dir]].filter(Boolean).filter(z => (dir === "BUY" ? z.top < price : z.bottom > price));
-  if (!zones.length) return base;
+  if (!zones.length) return { display, raw: null };
   zones.sort((a, b) => (dir === "BUY" ? b.top - a.top : a.bottom - b.bottom));
   const z = zones[0];
   const limit = (z.top + z.bottom) / 2;
@@ -558,13 +649,25 @@ function buildLimitOrder(price, dir, atr, ob, fvg, rr) {
     price: limit.toFixed(2), source: z.type, sl: sl.toFixed(2),
     tp1: tps.tp1.toFixed(2), tp2: tps.tp2.toFixed(2), tp3: tps.tp3.toFixed(2), rr,
   };
-  if (dir === "BUY") base.buyLimit = order; else base.sellLimit = order;
-  return base;
+  if (dir === "BUY") display.buyLimit = order; else display.sellLimit = order;
+  const loggable = risk >= atr * 0.5 && risk <= atr * 3;
+  display.trackable = loggable; // false = shown on the website only. Stop is too tight or too wide, so it is NOT logged or emailed.
+  const raw = loggable ? { price: limit, sl, tp1: tps.tp1, tp2: tps.tp2, tp3: tps.tp3, source: z.type } : null;
+  return { display, raw };
 }
 
-// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-// ROUTES
-// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+function makeLimitRecord(raw, pair, htf, ltf, last, dir, rr) {
+  return {
+    id: `${pair}-${ltf}-${last.ts}-${dir}-LIMIT`,
+    type: "LIMIT",
+    pair, direction: dir, htf, ltf,
+    entry: raw.price, stopLoss: raw.sl, tp1: raw.tp1, tp2: raw.tp2, tp3: raw.tp3, rr,
+    source: raw.source, grade: null, confluence: null, groups: [raw.source],
+    createdTime: last.time, createdTs: last.ts,
+    status: "PENDING", tpReached: 0, filledTs: null, markPrice: null,
+    loggedAt: new Date().toISOString(), closedAt: null,
+  };
+}
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 // ANALYSIS: reads candles and returns a result. It NEVER saves or emails.
@@ -634,8 +737,13 @@ async function analyze(pair, selectedTF) {
         ? `${pair} bias is ${biasDirection} but price is deep in ${htfRange.position} (${htfRange.pct}%). Need all 3 confirmations. Have ${matched.length}.`
         : `${pair} ${htf} bias: ${biasDirection} (${structureBias}). Market: ${marketState}. ${exhaustion ? "⚠️ Exhaustion. " : ""}Waiting for ${ltf} entry (${matched.length}/${needed} confirmations).`,
     };
-    if (!zoneConflict) body.limitOrders = buildLimitOrder(last.close, biasDirection, ltfATR, obs, fvgs, rr);
-    return msg(body);
+    let limit = null;
+    if (!zoneConflict) {
+      const lo = buildLimitOrder(last.close, biasDirection, ltfATR, obs, fvgs, rr);
+      body.limitOrders = lo.display;
+      if (lo.raw) limit = makeLimitRecord(lo.raw, pair, htf, ltf, last, biasDirection, rr);
+    }
+    return { kind: "message", body, limit };
   }
 
   // ── Stop loss: behind the zone and/or the sweep extreme (the wider of the two) ──
@@ -710,12 +818,13 @@ async function analyze(pair, selectedTF) {
 
   const record = {
     id: `${pair}-${ltf}-${last.ts}-${biasDirection}`,
+    type: "MARKET",
     pair, direction: biasDirection, htf, ltf,
     entry, stopLoss, tp1: tps.tp1, tp2: tps.tp2, tp3: tps.tp3, rr,
     grade, confluence,
     groups: matched.map(m => m.type),
     createdTime: last.time, createdTs: last.ts,
-    status: "OPEN", tpReached: 0,
+    status: "OPEN", tpReached: 0, filledTs: last.ts, markPrice: null,
     loggedAt: new Date().toISOString(), closedAt: null,
   };
 
@@ -729,23 +838,78 @@ async function analyze(pair, selectedTF) {
 function isDuplicateSignal(pair, direction, ltf, createdTs) {
   const cooldownMs = COOLDOWN_CANDLES * INTERVAL_MIN[ltf] * 60 * 1000;
   return signals.some(s =>
+    (s.type || "MARKET") === "MARKET" &&
     s.pair === pair && s.direction === direction && s.ltf === ltf &&
     createdTs - s.createdTs >= 0 && createdTs - s.createdTs < cooldownMs
   );
 }
 
-// returns "LOGGED", "DUPLICATE" or "STALE"
+// Session, weekend and news filter. ts = the time the signal exists (candle close). Returns a reason or null.
+function tradeBlockReason(pair, ts) {
+  if (SESSION_FILTER_PAIRS.includes(pair)) {
+    const d = new Date(ts);
+    const day = d.getUTCDay();
+    const h = d.getUTCHours() + d.getUTCMinutes() / 60;
+    if (day === 0 || day === 6) return "WEEKEND";
+    if (h < SESSION_START_UTC || h >= SESSION_END_UTC) return "OUT_OF_SESSION";
+  }
+  if (NEWS_BLOCKS.some(w => ts >= w.from && ts <= w.to)) return "NEWS_BLOCK";
+  return null;
+}
+
+// ONE open trade per pair: a filled position blocks every new signal and limit for that pair.
+function activeTrade(pair) { return signals.find(s => s.pair === pair && s.status === "OPEN"); }
+function pendingLimit(pair) { return signals.find(s => s.pair === pair && s.status === "PENDING"); }
+function cancelPending(pair, reason) {
+  for (const s of signals) {
+    if (s.pair === pair && s.status === "PENDING") { s.status = reason; s.closedAt = new Date().toISOString(); }
+  }
+}
+
+// returns "LOGGED", "STALE", "WEEKEND", "OUT_OF_SESSION", "NEWS_BLOCK", "BLOCKED_OPEN_TRADE" or "DUPLICATE"
 function logSignalIfNew(result) {
   const r = result.record;
   const ltfMs = INTERVAL_MIN[r.ltf] * 60 * 1000;
   // Old candle = market closed or stale data. A signal from it is not tradable, so don't log it.
   if (Date.now() - r.createdTs > 3 * ltfMs) return "STALE";
+  const blocked = tradeBlockReason(r.pair, r.createdTs + ltfMs);
+  if (blocked) return blocked;
+  if (activeTrade(r.pair)) return "BLOCKED_OPEN_TRADE";
   if (isDuplicateSignal(r.pair, r.direction, r.ltf, r.createdTs)) return "DUPLICATE";
 
+  cancelPending(r.pair, "SUPERSEDED"); // a market entry replaces any waiting limit on this pair
   signals.push({ ...r, display: result.body });
   saveSignals();
   latestSignal = result.body;
   sendSignalEmail(result.body).catch(err => console.error("Email error:", err));
+  return "LOGGED";
+}
+
+// returns "LOGGED", "STALE", "WEEKEND", "OUT_OF_SESSION", "NEWS_BLOCK", "BLOCKED_OPEN_TRADE", "PENDING_EXISTS" or "DUPLICATE"
+function logLimitIfNew(result) {
+  const r = result.limit;
+  const ltfMs = INTERVAL_MIN[r.ltf] * 60 * 1000;
+  if (Date.now() - r.createdTs > 3 * ltfMs) return "STALE";
+  const blocked = tradeBlockReason(r.pair, r.createdTs + ltfMs);
+  if (blocked) return blocked;
+  if (activeTrade(r.pair)) return "BLOCKED_OPEN_TRADE";
+
+  const pending = pendingLimit(r.pair);
+  if (pending) {
+    if (pending.direction === r.direction) return "PENDING_EXISTS";
+    cancelPending(r.pair, "CANCELLED_BIAS_FLIP"); // bias turned, the old limit is no longer wanted
+  }
+
+  // same zone seen again within 12 hours = same idea, don't repeat it
+  const sameZone = signals.some(s =>
+    s.type === "LIMIT" && s.pair === r.pair && s.ltf === r.ltf && s.direction === r.direction &&
+    Math.abs(s.entry - r.entry) < 0.5 && r.createdTs - s.createdTs < 12 * 60 * 60 * 1000
+  );
+  if (sameZone) return "DUPLICATE";
+
+  signals.push({ ...r, display: result.body });
+  saveSignals();
+  sendLimitEmail(r).catch(err => console.error("Limit email error:", err));
   return "LOGGED";
 }
 
@@ -776,6 +940,9 @@ async function scanTick() {
         if (result.kind === "signal") {
           const outcome = logSignalIfNew(result);
           console.log(`[scan] ${SCAN_PAIR} ${tf} ${result.body.direction} grade ${result.body.grade}: ${outcome}`);
+        } else if (result.kind === "message" && result.limit) {
+          const outcome = logLimitIfNew(result);
+          console.log(`[scan] ${SCAN_PAIR} ${tf} ${result.limit.direction} LIMIT @ ${result.limit.entry.toFixed(2)}: ${outcome}`);
         }
       } catch (err) {
         console.error(`[scan] ${tf} failed:`, err.message);
@@ -846,30 +1013,99 @@ app.get("/mtf/:pair", async (req, res) => {
   }
 });
 
-// Real results from your own logged signals
-function summarize(list) {
-  const n = list.length;
-  const pct = k => (n ? Math.round((list.filter(s => s.tpReached >= k).length / n) * 1000) / 10 : null);
-  return {
-    total: n,
-    tp1HitPct: pct(1),
-    tp2HitPct: pct(2),
-    tp3HitPct: pct(3),
-    stoppedOutNoTpPct: n ? Math.round((list.filter(s => s.status === "SL").length / n) * 1000) / 10 : null,
-  };
+// ━━━ STATS: average R per trade, with costs subtracted ━━━
+// R = profit measured in units of the stop distance. -1R = full stop loss.
+// Three exit styles are shown side by side so you can see which one actually pays:
+//   tp1    = close everything at TP1
+//   tp3    = close everything at TP3
+//   thirds = close 1/3 at each TP, stop stays where it was (no breakeven)
+// A trade that expired while open is valued at its last close.
+function tradeR(s, model) {
+  if (s.type === "LIMIT" && !s.filledTs) return null;      // never filled = not a trade
+  const risk = Math.abs(s.entry - s.stopLoss);
+  if (!risk) return null;
+  const sign = s.direction === "BUY" ? 1 : -1;
+  const m = [1, (1 + s.rr) / 2, s.rr];                     // R multiple of TP1, TP2, TP3
+  const t = s.tpReached || 0;
+  const stopped = s.status === "SL" || /_THEN_SL$/.test(s.status);
+  const expired = /EXPIRED$/.test(s.status);               // "EXPIRED" or "TPn_EXPIRED"
+  const markR = s.markPrice != null ? (sign * (s.markPrice - s.entry)) / risk : 0;
+
+  let r;
+  if (model === "thirds") {
+    let sum = 0;
+    for (let k = 1; k <= 3; k++) {
+      if (t >= k) sum += m[k - 1];
+      else if (stopped) sum += -1;
+      else if (expired) sum += markR;
+      else return null;                                    // still open
+    }
+    r = sum / 3;
+  } else {
+    const n = model === "tp1" ? 1 : 3;
+    if (t >= n) r = m[n - 1];
+    else if (stopped) r = -1;
+    else if (expired) r = markR;
+    else return null;                                      // still open
+  }
+  return r - (COSTS[s.pair] || 0) / risk;
+}
+
+const round = (x, d = 2) => Math.round(x * 10 ** d) / 10 ** d;
+
+function summarizeR(list) {
+  const out = {};
+  for (const model of ["tp1", "thirds", "tp3"]) {
+    const rs = list.map(s => tradeR(s, model)).filter(r => r !== null);
+    const total = rs.reduce((a, b) => a + b, 0);
+    out[model] = {
+      trades: rs.length,
+      avgR: rs.length ? round(total / rs.length) : null,
+      totalR: round(total),
+      winPct: rs.length ? round((rs.filter(r => r > 0).length / rs.length) * 100, 1) : null,
+    };
+  }
+  return out;
 }
 
 app.get("/stats", (req, res) => {
-  const closed = signals.filter(s => s.status !== "OPEN" && s.status !== "UNKNOWN");
+  const settled = list => list.filter(s => tradeR(s, "thirds") !== null);
+  const market = signals.filter(s => (s.type || "MARKET") === "MARKET");
+  const limits = signals.filter(s => s.type === "LIMIT");
+
+  const stillPending = limits.filter(s => s.status === "PENDING").length;
+  const decided = limits.length - stillPending;
+  const filledN = limits.filter(s => s.filledTs).length;
+
+  const closedTrades = settled(signals).length;
   res.json({
-    open: signals.filter(s => s.status === "OPEN").length,
-    closed: closed.length,
-    note: closed.length < 100 ? "Sample too small. Do not trust these numbers until 100+ closed signals." : "OK",
-    overall: summarize(closed),
-    byGrade: {
-      A: summarize(closed.filter(s => s.grade === "A")),
-      B: summarize(closed.filter(s => s.grade === "B")),
-      C: summarize(closed.filter(s => s.grade === "C")),
+    note: closedTrades < 100
+      ? "Sample too small. Do not trust avgR until 100+ closed trades."
+      : "OK",
+    openTrades: signals.filter(s => s.status === "OPEN").length,
+    pendingLimits: stillPending,
+    closedTrades,
+    costPerTradeInPriceUnits: COSTS,
+    exitModels: {
+      tp1: "close everything at TP1",
+      tp3: "close everything at TP3",
+      thirds: "close 1/3 at each TP, stop never moved",
+    },
+    all: summarizeR(settled(signals)),
+    market: summarizeR(settled(market)),
+    limit: {
+      created: limits.length,
+      filled: filledN,
+      fillRatePct: decided ? round((filledN / decided) * 100, 1) : null,
+      missed: limits.filter(s => s.status === "MISSED").length,
+      expiredUnfilled: limits.filter(s => s.status === "EXPIRED_UNFILLED").length,
+      cancelled: limits.filter(s => /^(SUPERSEDED|CANCELLED)/.test(s.status)).length,
+      ...summarizeR(settled(limits)),
+    },
+    marketByGrade: {
+      A: summarizeR(settled(market.filter(s => s.grade === "A"))),
+      B: summarizeR(settled(market.filter(s => s.grade === "B"))),
+      C: summarizeR(settled(market.filter(s => s.grade === "C"))),
     },
   });
 });
@@ -931,10 +1167,20 @@ app.get("/signal", (req, res) => {
 });
 
 const PORT = process.env.PORT || 3001;
-app.listen(PORT, () => {
-  console.log(`Server running on port ${PORT}`);
-  console.log(`Scanner: ${SCAN_PAIR} on [${SCAN_TFS.join(", ")}], fixed RR ${SIGNAL_RR}`);
-  if (!SCAN_TFS.length) console.warn("⚠️ SCAN_TFS has no valid timeframe. Scanner will do nothing.");
-  setInterval(scanTick, 30 * 1000);
-  setTimeout(scanTick, 5 * 1000);
-});
+if (require.main === module) {
+  app.listen(PORT, () => {
+    console.log(`Server running on port ${PORT}`);
+    console.log(`Scanner: ${SCAN_PAIR} on [${SCAN_TFS.join(", ")}], fixed RR ${SIGNAL_RR}`);
+    console.log(`Session filter: ${SESSION_START_UTC}:00 to ${SESSION_END_UTC}:00 UTC for [${SESSION_FILTER_PAIRS.join(", ")}], limit expiry ${LIMIT_EXPIRE_CANDLES} candles`);
+    if (!SCAN_TFS.length) console.warn("⚠️ SCAN_TFS has no valid timeframe. Scanner will do nothing.");
+    setInterval(scanTick, 30 * 1000);
+    setTimeout(scanTick, 5 * 1000);
+  });
+} else {
+  // loaded by a test or backtest script: do not start the server or the scanner
+  module.exports = {
+    analyze, evaluateTrade, tradeR, summarizeR, tradeBlockReason,
+    logSignalIfNew, logLimitIfNew, signals, resend, setCache, fetchCandles,
+    buildLimitOrder, makeLimitRecord, detectOrderBlock, detectFVG, calcATR,
+  };
+}
