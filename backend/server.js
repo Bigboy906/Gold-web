@@ -867,29 +867,33 @@ function cancelPending(pair, reason) {
 }
 
 // returns "LOGGED", "STALE", "WEEKEND", "OUT_OF_SESSION", "NEWS_BLOCK", "BLOCKED_OPEN_TRADE" or "DUPLICATE"
-function logSignalIfNew(result) {
+function logSignalIfNew(result, opts = {}) {
+  const now = opts.now ?? Date.now();
   const r = result.record;
   const ltfMs = INTERVAL_MIN[r.ltf] * 60 * 1000;
   // Old candle = market closed or stale data. A signal from it is not tradable, so don't log it.
-  if (Date.now() - r.createdTs > 3 * ltfMs) return "STALE";
+  if (now - r.createdTs > 3 * ltfMs) return "STALE";
   const blocked = tradeBlockReason(r.pair, r.createdTs + ltfMs);
   if (blocked) return blocked;
   if (activeTrade(r.pair)) return "BLOCKED_OPEN_TRADE";
   if (isDuplicateSignal(r.pair, r.direction, r.ltf, r.createdTs)) return "DUPLICATE";
 
   cancelPending(r.pair, "SUPERSEDED"); // a market entry replaces any waiting limit on this pair
-  signals.push({ ...r, display: result.body });
-  saveSignals();
-  latestSignal = result.body;
-  sendSignalEmail(result.body).catch(err => console.error("Email error:", err));
+  signals.push(opts.dry ? { ...r } : { ...r, display: result.body });
+  if (!opts.dry) {
+    saveSignals();
+    latestSignal = result.body;
+    sendSignalEmail(result.body).catch(err => console.error("Email error:", err));
+  }
   return "LOGGED";
 }
 
 // returns "LOGGED", "STALE", "WEEKEND", "OUT_OF_SESSION", "NEWS_BLOCK", "BLOCKED_OPEN_TRADE", "PENDING_EXISTS" or "DUPLICATE"
-function logLimitIfNew(result) {
+function logLimitIfNew(result, opts = {}) {
+  const now = opts.now ?? Date.now();
   const r = result.limit;
   const ltfMs = INTERVAL_MIN[r.ltf] * 60 * 1000;
-  if (Date.now() - r.createdTs > 3 * ltfMs) return "STALE";
+  if (now - r.createdTs > 3 * ltfMs) return "STALE";
   const blocked = tradeBlockReason(r.pair, r.createdTs + ltfMs);
   if (blocked) return blocked;
   if (activeTrade(r.pair)) return "BLOCKED_OPEN_TRADE";
@@ -907,9 +911,11 @@ function logLimitIfNew(result) {
   );
   if (sameZone) return "DUPLICATE";
 
-  signals.push({ ...r, display: result.body });
-  saveSignals();
-  sendLimitEmail(r).catch(err => console.error("Limit email error:", err));
+  signals.push(opts.dry ? { ...r } : { ...r, display: result.body });
+  if (!opts.dry) {
+    saveSignals();
+    sendLimitEmail(r).catch(err => console.error("Limit email error:", err));
+  }
   return "LOGGED";
 }
 
@@ -1182,5 +1188,10 @@ if (require.main === module) {
     analyze, evaluateTrade, tradeR, summarizeR, tradeBlockReason,
     logSignalIfNew, logLimitIfNew, signals, resend, setCache, fetchCandles,
     buildLimitOrder, makeLimitRecord, detectOrderBlock, detectFVG, calcATR,
+    TWELVE_KEY, TF_MAP, INTERVAL_MIN,
+    config: {
+      SIGNAL_RR, COSTS, SESSION_START_UTC, SESSION_END_UTC, SESSION_FILTER_PAIRS,
+      LIMIT_EXPIRE_CANDLES, COOLDOWN_CANDLES, EXPIRE_CANDLES,
+    },
   };
 }

@@ -1,0 +1,4 @@
+﻿backtest_data_*.json
+backtest_trades_*.csv
+signals.json
+.env
