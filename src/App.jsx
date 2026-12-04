@@ -5,6 +5,7 @@ import SignalHistory from "./SignalHistory";
 import NewsFilter from "./NewsFilter";
 import MultiTimeframe from "./MultiTimeframe";
 import Sentiment from "./Sentiment";
+import Zones from "./Zones";
 
 const API = "https://gold-web.onrender.com";
 const TIMEFRAMES = ["5m", "15m", "30m", "1H", "4H"];
@@ -157,8 +158,8 @@ export default function App() {
   ];
   const allTickers = [...tickerItems, ...tickerItems, ...tickerItems];
   const currentPrice = prices[selectedPair];
-  const tabs = ["signal", "chart", "tools", "market"];
-  const tabLabels = { signal: "Signal", chart: "Chart", tools: "Tools", market: "Market" };
+  const tabs = ["signal", "zones", "chart", "tools", "market"];
+  const tabLabels = { signal: "Signal", zones: "Zones", chart: "Chart", tools: "Tools", market: "Market" };
   const rr = signal?.rr || 3;
 
   const chip = (bg, color, border) => ({ padding: "2px 8px", borderRadius: 20, fontSize: 10, background: bg, color, border: `1px solid ${border}` });
@@ -451,6 +452,9 @@ export default function App() {
               )}
             </div>
           )}
+
+          {/* ZONES TAB */}
+          {activeTab === "zones" && <Zones api={API} pair={selectedPair} price={prices[selectedPair]} />}
 
           {/* CHART TAB */}
           {activeTab === "chart" && (

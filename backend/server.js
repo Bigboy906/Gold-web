@@ -61,6 +61,10 @@ const NEWS_BLOCKS = (process.env.NEWS_BLOCKS || "")
   .filter(w => isFinite(w.from) && isFinite(w.to));
 
 // Cost per trade in PRICE units (spread + slippage). Subtracted from every trade in the R stats.
+// LOOSE_CANDLE=1 accepts a "near engulfing" candle (its body covers all but the last 25% of the previous body).
+// Default is OFF, so the live bot behaves exactly as before. Only the backtest turns it on (node backtest.js --loose).
+const LOOSE_CANDLE = process.env.LOOSE_CANDLE === "1";
+
 const COSTS = {
   "XAU/USD": parseFloat(process.env.COST_XAU || "0.5"),
   "BTC/USD": parseFloat(process.env.COST_BTC || "40"),
@@ -575,8 +579,9 @@ function detectCandleConfirm(candles, atr) {
 
   const prevBody = Math.abs(prev.close - prev.open);
   if (prevBody >= atr * 0.2) {
-    if (prev.close < prev.open && last.close > last.open && last.close > prev.open && last.open < prev.close) out.BUY = { type: "Bullish Engulfing" };
-    if (prev.close > prev.open && last.close < last.open && last.close < prev.open && last.open > prev.close) out.SELL = { type: "Bearish Engulfing" };
+    const slack = LOOSE_CANDLE ? 0.25 * prevBody : 0;
+    if (prev.close < prev.open && last.close > last.open && last.close > prev.open - slack && last.open < prev.close + slack) out.BUY = { type: last.close > prev.open && last.open < prev.close ? "Bullish Engulfing" : "Bullish Near-Engulfing" };
+    if (prev.close > prev.open && last.close < last.open && last.close < prev.open + slack && last.open > prev.close - slack) out.SELL = { type: last.close < prev.open && last.open > prev.close ? "Bearish Engulfing" : "Bearish Near-Engulfing" };
   }
 
   const wicks = c => ({
@@ -955,6 +960,7 @@ async function scanTick() {
       }
     }
     await resolveOpenSignals(); // check TP/SL on open signals
+    await processZones();       // watch the zones you marked
   } catch (err) {
     console.error("[scan] tick failed:", err.message);
   } finally {
@@ -1172,6 +1178,184 @@ app.get("/signal", (req, res) => {
   else res.json({ message: "No signal yet" });
 });
 
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+// ZONES TAB: you mark a zone, the server watches it and emails you at each step
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+const Zones = require("./zones.js");
+const ZONES_FILE = path.join(DATA_DIR, "zones.json");
+const MAX_LIVE_ZONES = 40;
+
+function loadZones() {
+  try { return JSON.parse(fs.readFileSync(ZONES_FILE, "utf8")); }
+  catch { return []; }
+}
+const zones = loadZones();
+function saveZones() {
+  try { fs.writeFileSync(ZONES_FILE, JSON.stringify(zones, null, 2)); }
+  catch (err) { console.error("Could not save zones:", err.message); }
+}
+
+// Every /zones route needs the key. Set ZONES_KEY in the server environment, and type the same key once on the site.
+function zonesAuth(req, res, next) {
+  const key = process.env.ZONES_KEY;
+  if (!key) return res.status(503).json({ error: "Set ZONES_KEY in the server environment first." });
+  if (req.headers["x-zones-key"] !== key) return res.status(401).json({ error: "Wrong or missing key." });
+  next();
+}
+
+const isLiveZone = z => !Zones.FINAL.has(z.state) || (z.trade && z.trade.status === "OPEN");
+
+app.get("/zones", zonesAuth, (req, res) => res.json({ zones: zones.slice().reverse() }));
+
+app.post("/zones", zonesAuth, (req, res) => {
+  const v = Zones.validateZoneInput(req.body || {});
+  if (v.error) return res.status(400).json({ error: v.error });
+  if (zones.filter(z => !Zones.FINAL.has(z.state)).length >= MAX_LIVE_ZONES) return res.status(400).json({ error: "Too many live zones. Remove some first." });
+  const z = {
+    id: `z_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+    ...v.value,
+    state: "WAITING",
+    createdTs: Math.ceil(Date.now() / 300000) * 300000,       // watching starts with the next closed 5m candle
+    createdAt: new Date().toISOString(),
+    events: [], trade: null, actualR: null,
+  };
+  zones.push(z);
+  saveZones();
+  res.json({ zone: z });
+});
+
+app.patch("/zones/:id", zonesAuth, (req, res) => {
+  const z = zones.find(x => x.id === req.params.id);
+  if (!z) return res.status(404).json({ error: "Zone not found" });
+  const b = req.body || {};
+  if ("actualR" in b) {
+    if (b.actualR === null || b.actualR === "") z.actualR = null;
+    else if (isFinite(Number(b.actualR))) z.actualR = Number(b.actualR);
+    else return res.status(400).json({ error: "My result must be a number (in R)" });
+  }
+  if ("note" in b) z.note = String(b.note || "").slice(0, 300);
+  saveZones();
+  res.json({ zone: z });
+});
+
+app.delete("/zones/:id", zonesAuth, (req, res) => {
+  const i = zones.findIndex(x => x.id === req.params.id);
+  if (i === -1) return res.status(404).json({ error: "Zone not found" });
+  const z = zones[i];
+  if (!Zones.FINAL.has(z.state)) {                              // still waiting: stop watching it
+    z.state = "REMOVED"; z.events.push({ type: "REMOVED", ts: Date.now() });
+  } else if (z.trade && z.trade.status === "OPEN") {            // trade still being tracked: stop tracking it
+    z.trade.status = "UNTRACKED"; z.events.push({ type: "UNTRACKED", ts: Date.now() });
+  } else zones.splice(i, 1);                                    // finished: remove it from the list
+  saveZones();
+  res.json({ ok: true });
+});
+
+const r2 = x => (x === null || x === undefined || !isFinite(x) ? null : Math.round(x * 100) / 100);
+app.get("/zones/stats", zonesAuth, (req, res) => {
+  const states = {};
+  zones.forEach(z => { states[z.state] = (states[z.state] || 0) + 1; });
+  const closed = zones.filter(z => z.trade && ["TP", "SL", "EXPIRED"].includes(z.trade.status));
+  const net = closed.map(z => z.trade.netR);
+  const avg = a => (a.length ? a.reduce((x, y) => x + y, 0) / a.length : null);
+  const both = closed.filter(z => typeof z.actualR === "number");
+  res.json({
+    zonesMarked: zones.length,
+    states,
+    entriesFormed: zones.filter(z => z.trade).length,
+    closedTrades: closed.length,
+    avgSoftwareR: r2(avg(net)),
+    winPct: closed.length ? r2((net.filter(r => r > 0).length / closed.length) * 100) : null,
+    totalSoftwareR: r2(net.reduce((a, b) => a + b, 0)),
+    compare: {
+      setupsWithYourResult: both.length,
+      avgSoftwareR: r2(avg(both.map(z => z.trade.netR))),
+      avgYourR: r2(avg(both.map(z => z.actualR))),
+    },
+    note: closed.length < 30 ? "Fewer than 30 finished trades. Treat the averages as noise." : "OK",
+  });
+});
+
+async function sendZoneEmail(z, e) {
+  const dir = z.dir === "SELL" ? "🔴 SELL" : "🟢 BUY";
+  const range = `${z.bottom} to ${z.top}${z.label ? " (" + z.label + ")" : ""}`;
+  let subject, title, lines;
+  if (e.type === "TOUCH") {
+    subject = `📍 ${z.pair} price touched your ${z.dir} zone ${z.bottom}-${z.top}`;
+    title = "Price touched your zone";
+    lines = [`Zone: ${range}`, `Touch price: ${e.price}`, "Next: waiting for a 5m MSS. Nothing to do yet."];
+  } else if (e.type === "MSS") {
+    subject = `⚡ ${z.pair} 5m MSS confirmed on your ${z.dir} zone`;
+    title = "5m MSS confirmed";
+    lines = [`Zone: ${range}`, `Broken level: ${e.level}`, `Next: ${z.dir === "SELL" ? "sell" : "buy"} entry is on the retest of ${e.level} (within 1 hour).`];
+  } else if (e.type === "ENTRY") {
+    subject = `🎯 ${z.pair} ${z.dir} ENTRY at ${e.entry.toFixed(2)} | SL ${e.stop.toFixed(2)} | TP ${e.target.toFixed(2)}`;
+    title = `${dir} entry: retest of the broken level`;
+    lines = [`Zone: ${range}`, `Entry: ${e.entry.toFixed(2)}`, `Stop loss: ${e.stop.toFixed(2)} (risk ${Math.abs(e.entry - e.stop).toFixed(2)})`, `Target: ${e.target.toFixed(2)} (${e.targetTag}) = ${e.plannedR.toFixed(1)}R`, "Put the stop in MT5 as a real order. These numbers are a suggestion, you decide."];
+  } else if (e.type === "RESULT") {
+    subject = `${e.status === "TP" ? "✅" : "❌"} ${z.pair} ${z.dir} trade closed: ${e.status} (${e.netR >= 0 ? "+" : ""}${e.netR.toFixed(2)}R after cost)`;
+    title = `Trade closed: ${e.status}`;
+    lines = [`Zone: ${range}`, `Result: ${e.netR >= 0 ? "+" : ""}${e.netR.toFixed(2)}R after cost`, "Open the Zones tab and type your own result to compare."];
+  } else return;
+  const html = `<div style="font-family: sans-serif; background: #0a0a0f; color: white; padding: 24px; border-radius: 12px; max-width: 500px;">
+    <h2 style="color: #f59e0b;">${title}</h2>
+    <h3 style="color: white;">${dir} ${z.pair}</h3>
+    ${lines.map(l => `<p style="color: #d1d5db; font-size: 14px;">${l}</p>`).join("")}
+    <p style="color: #6b7280; font-size: 11px; margin-top: 16px;">Sent at ${new Date().toUTCString()}</p></div>`;
+  try { await resend.emails.send({ from: "GoldSignal <onboarding@resend.dev>", to: [ALERT_EMAIL], subject, html }); }
+  catch (err) { console.error("Zone email error:", err.message); }
+}
+
+// liquidity levels (1H and 4H swings, previous day high/low) used for the target when an entry forms
+async function getTargetLevels(pair) {
+  try {
+    const h1 = await fetchCandles(pair, "1H", 100);
+    const h4 = await fetchCandles(pair, "4H", 100);
+    if (!h1 || !h4) return [];
+    return Zones.buildTargetLevels(h1.map(c => ({ ...c, end: c.ts + 3600000 })), h4.map(c => ({ ...c, end: c.ts + 4 * 3600000 })), Date.now());
+  } catch (err) {
+    console.error("[zones] could not load levels for the target, using 3R:", err.message);
+    return [];                                   // the zone is still processed, with a 3R target
+  }
+}
+
+const SEND_FOR = new Set(["TOUCH", "MSS", "ENTRY"]);
+async function processZones() {
+  const live = zones.filter(isLiveZone);
+  if (!live.length) return;
+  const byPair = {};
+  for (const z of live) (byPair[z.pair] ||= []).push(z);
+  let changed = false;
+  for (const pair of Object.keys(byPair)) {
+    try {
+      const raw = await fetchCandles(pair, "5m", 100);
+      if (!raw || !raw.length) continue;
+      const c5 = raw.map(c => ({ ...c, end: c.ts + 300000 }));
+      let levels = null;
+      for (const z of byPair[pair]) {
+        if (!Zones.FINAL.has(z.state)) {
+          const sell = z.dir === "SELL";
+          const mayEnter = z.state !== "WAITING" || c5.some(c => c.ts >= z.createdTs && c.ts > (z.lastTs ?? 0) && (sell ? c.high >= z.bottom : c.low <= z.top));
+          if (mayEnter && levels === null) levels = await getTargetLevels(pair);
+          const before = z.lastTs;
+          const evs = Zones.advanceZone(z, c5, { levels: levels || [] });
+          if (z.lastTs !== before) changed = true;
+          for (const e of evs) if (SEND_FOR.has(e.type)) sendZoneEmail(z, e).catch(() => {});
+        }
+        if (z.trade && z.trade.status === "OPEN") {
+          const before = z.trade.lastTs;
+          const res = Zones.evaluateZoneTrade(z, c5, COSTS[pair] || 0);
+          if (z.trade.lastTs !== before) changed = true;
+          if (res) sendZoneEmail(z, res).catch(() => {});
+        }
+      }
+    } catch (err) {
+      console.error(`[zones] ${pair} failed:`, err.message);
+    }
+  }
+  if (changed) saveZones();
+}
+
 const PORT = process.env.PORT || 3001;
 if (require.main === module) {
   app.listen(PORT, () => {
@@ -1188,6 +1372,7 @@ if (require.main === module) {
     analyze, evaluateTrade, tradeR, summarizeR, tradeBlockReason,
     logSignalIfNew, logLimitIfNew, signals, resend, setCache, fetchCandles,
     buildLimitOrder, makeLimitRecord, detectOrderBlock, detectFVG, calcATR,
+    app, zones, processZones, saveZones,
     TWELVE_KEY, TF_MAP, INTERVAL_MIN,
     config: {
       SIGNAL_RR, COSTS, SESSION_START_UTC, SESSION_END_UTC, SESSION_FILTER_PAIRS,
